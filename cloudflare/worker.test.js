@@ -544,8 +544,7 @@ test("vacancy route renders unique metadata, full details and valid structured d
   const breadcrumbData = jsonLdValues.find(data => data["@type"] === "BreadcrumbList");
   const articleData = jsonLdValues.find(data => data["@type"] === "Article");
   const websiteData = jsonLdValues.find(data => data["@type"] === "WebSite");
-  assert.equal(articleData.headline, "Assistant Director: Example");
-  assert.equal(articleData.mainEntityOfPage, `https://jobs.example/${slug}/`);
+  assert.equal(articleData, undefined, "job pages carry JobPosting markup only, not Article");
   assert.equal(websiteData.name, "DPSA Government Jobs");
   assert.deepEqual(breadcrumbData.itemListElement.map(item => item.name), [
     "Home", "Circular 1 of 2099", "Contract", "Department of Health", "Assistant Director: Example"
@@ -559,6 +558,11 @@ test("vacancy route renders unique metadata, full details and valid structured d
   assert.equal(structuredData.jobLocation.address.addressRegion, "Limpopo");
   assert.equal(structuredData.validThrough, "2099-12-31T16:00:00+02:00");
   assert.match(structuredData.description, /<ul><li>A relevant qualification/);
+  assert.deepEqual(structuredData.baseSalary, {
+    "@type": "MonetaryAmount",
+    currency: "ZAR",
+    value: { "@type": "QuantitativeValue", value: 300000, unitText: "YEAR" }
+  });
 });
 
 test("highlights the search term in vacancy fields on detail pages", async () => {
@@ -1075,7 +1079,7 @@ test("untrusted vacancy text is escaped in the page and structured data", async 
   assert.match(html, /&lt;\/script&gt;&lt;script&gt;alert/);
 });
 
-test("sitemap and storage exclude expired jobs and removed or unknown job IDs redirect home", async () => {
+test("sitemap and storage exclude expired jobs, removed vacancies return 410 and unknown pages redirect home", async () => {
   const active = makeJob();
   const expired = makeJob({
     id: "closed-post",
@@ -1088,13 +1092,14 @@ test("sitemap and storage exclude expired jobs and removed or unknown job IDs re
   const sitemap = await sitemapResponse.text();
 
   assert.equal(sitemapResponse.status, 200);
-  assert.match(sitemap, /\/assistant-director-1-1-example-1\//);
+  assert.match(sitemap, /\/assistant-director-1-1-example-1\/<\/loc><lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/);
   assert.doesNotMatch(sitemap, /closed-post/);
   assert.deepEqual((await env.JOBS.get()).map(job => job.id), [active.id]);
 
   const closedResponse = await worker.fetch(new Request("https://jobs.example/closed-post-1-1-example-1/"), env);
-  assert.equal(closedResponse.status, 302);
-  assert.equal(closedResponse.headers.get("Location"), "https://dpsagovernmentjobs.co.za/");
+  assert.equal(closedResponse.status, 410);
+  assert.equal(closedResponse.headers.get("X-Robots-Tag"), "noindex");
+  assert.match(await closedResponse.text(), /This vacancy has closed/);
   const missingResponse = await worker.fetch(new Request("https://jobs.example/missing-title-and-reference/"), env);
   assert.equal(missingResponse.status, 302);
   assert.equal(missingResponse.headers.get("Location"), "https://dpsagovernmentjobs.co.za/");
@@ -1388,4 +1393,115 @@ test("automation notifications reject an invalid recipient in a recipient list",
   }), createEnv([]));
 
   assert.equal(response.status, 400);
+});
+
+function serviceAccountEnv(jobs) {
+  const env = createEnv(jobs);
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" }
+  });
+  env.GOOGLE_INDEXING_SERVICE_ACCOUNT_JSON = JSON.stringify({
+    type: "service_account",
+    client_email: "dsgjo-google-indexing@dsgjo-website-indexing.iam.gserviceaccount.com",
+    private_key: privateKey,
+    token_uri: "https://oauth2.googleapis.com/token"
+  });
+  return env;
+}
+
+function mockGoogle(t) {
+  const notifications = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const requestUrl = String(input);
+    if (requestUrl === "https://oauth2.googleapis.com/token") return Response.json({ access_token: "token" });
+    assert.equal(requestUrl, "https://indexing.googleapis.com/v3/urlNotifications:publish");
+    const body = JSON.parse(init.body);
+    notifications.push(body);
+    return Response.json({ urlNotificationMetadata: { url: body.url, latestUpdate: { notifyTime: "2026-12-11T07:00:00Z" } } });
+  });
+  return notifications;
+}
+
+test("hourly cron submits new vacancies newest first and stays within the daily indexing limit", async t => {
+  const jobs = Array.from({ length: 5 }, (_, index) => makeJob({
+    id: `job-${index}`,
+    postNo: `1/${index + 1}`,
+    refNo: `EXAMPLE/${index + 1}`
+  }));
+  const env = serviceAccountEnv(jobs);
+  env.GOOGLE_INDEXING_DAILY_LIMIT = "3";
+  const notifications = mockGoogle(t);
+
+  await worker.scheduled({ scheduledTime: Date.now() }, env);
+  assert.equal(notifications.length, 3);
+  assert.ok(notifications.every(item => item.type === "URL_UPDATED"));
+  assert.match(notifications[0].url, /-1-5-/);
+
+  await worker.scheduled({ scheduledTime: Date.now() }, env);
+  assert.equal(notifications.length, 3, "no more requests once the daily limit is used");
+  const history = await env.JOBS.get("google-indexing:history", "json");
+  assert.equal(history.length, 3);
+  assert.ok(history.every(item => item.automatic));
+});
+
+test("hourly cron tells Google when a submitted vacancy has been removed", async t => {
+  const active = makeJob();
+  const env = serviceAccountEnv([active]);
+  const removedUrl = "https://jobs.dpsagovernmentjobs.co.za/closed-post-9-9-old-1/";
+  await env.JOBS.put("google-indexing:history", JSON.stringify([
+    { jobId: "closed", title: "Closed", url: removedUrl, submittedAt: "2026-11-01T00:00:00.000Z", submissionCount: 1, indexStatus: null }
+  ]));
+  const notifications = mockGoogle(t);
+
+  await worker.scheduled({ scheduledTime: Date.now() }, env);
+  assert.deepEqual(notifications.map(item => item.type), ["URL_UPDATED", "URL_DELETED"]);
+  assert.equal(notifications[1].url, removedUrl);
+  const history = await env.JOBS.get("google-indexing:history", "json");
+  assert.ok(history.find(item => item.url === removedUrl).deletedAt);
+
+  await worker.scheduled({ scheduledTime: Date.now() }, env);
+  assert.equal(notifications.length, 2, "each vacancy is submitted or removed only once");
+});
+
+test("indexing history reports vacancies without JobPosting markup or with incomplete text", async () => {
+  const good = makeJob();
+  const thin = makeJob({
+    id: "thin-job",
+    postNo: "1/2",
+    requirements: "",
+    duties: "The successful candidate will be required to perform the following",
+    applications: "",
+    closingDate: "",
+    posted: "Closing date: check official advert"
+  });
+  const env = createEnv([good, thin]);
+  const response = await worker.fetch(new Request("https://jobs.example/api/indexing/history", {
+    headers: { Authorization: "Bearer test-token" }
+  }), env);
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.deepEqual(body.quality, [{
+    jobId: "thin-job",
+    schemaIssue: "Description shorter than 100 characters",
+    warnings: ["Duties look incomplete", "Closing date missing"]
+  }]);
+  assert.equal(body.usage.automaticLimit, 180);
+});
+
+test("salary ranges are marked up as yearly minimum and maximum, but salary-guide estimates are not", async () => {
+  const ranged = makeJob({ salaryText: "R237 453 – R279 708 per annum (Level 05)" });
+  const env = createEnv([ranged]);
+  const html = await (await worker.fetch(new Request(`https://jobs.example${jobPagePath(ranged)}`), env)).text();
+  const posting = [...html.matchAll(/<script type="application\/ld\+json">([^<]+)<\/script>/g)]
+    .map(([, data]) => JSON.parse(data)).find(data => data["@type"] === "JobPosting");
+  assert.deepEqual(posting.baseSalary.value, { "@type": "QuantitativeValue", minValue: 237453, maxValue: 279708, unitText: "YEAR" });
+
+  const guideOnly = makeJob({ salaryText: "Level 07" });
+  const guideEnv = createEnv([guideOnly]);
+  const guideHtml = await (await worker.fetch(new Request(`https://jobs.example${jobPagePath(guideOnly)}`), guideEnv)).text();
+  const guidePosting = [...guideHtml.matchAll(/<script type="application\/ld\+json">([^<]+)<\/script>/g)]
+    .map(([, data]) => JSON.parse(data)).find(data => data["@type"] === "JobPosting");
+  assert.equal(guidePosting.baseSalary, undefined);
 });

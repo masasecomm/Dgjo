@@ -92,6 +92,8 @@ let autoPublishBusy = false;
 let indexingHistoryBusy = false;
 let selectedIndexingBusy = false;
 let indexingSubmissionsByJobId = new Map();
+let vacancyQualityByJobId = new Map();
+let indexingUsage = null;
 const submittedJobIds = new Set();
 const indexingInProgress = new Set();
 const indexingFailures = new Map();
@@ -265,6 +267,8 @@ async function requestIndexingHistory() {
   if (!response.ok || !Array.isArray(result?.submissions)) {
     throw new Error(typeof result?.error === "string" ? result.error : `Could not load indexing history (HTTP ${response.status}).`);
   }
+  vacancyQualityByJobId = new Map((Array.isArray(result.quality) ? result.quality : []).map(item => [item.jobId, item]));
+  indexingUsage = result.usage ?? null;
   return result.submissions;
 }
 
@@ -372,7 +376,9 @@ function renderIndexingHistory(submissions) {
     submittedCell.textContent = `${formatIndexingDate(submission.submittedAt)}${submission.submissionCount > 1 ? ` · ${submission.submissionCount} requests` : ""}`;
     const statusCell = document.createElement("td");
     statusCell.className = "indexing-status";
-    if (submission.indexStatus) {
+    if (submission.deletedAt) {
+      statusCell.textContent = `Closed · removal sent to Google ${formatIndexingDate(submission.deletedAt)}`;
+    } else if (submission.indexStatus) {
       const { verdict, coverageState, lastCrawlTime } = submission.indexStatus;
       const statusText = verdict === "PASS" ? "Indexed"
         : verdict === "FAIL" ? "Not indexed"
@@ -453,7 +459,10 @@ async function refreshIndexingHistory({ inspectAll = false } = {}) {
         : `Checked the status of all ${submissions.length} submitted URLs.`;
       indexingHistoryStatus.classList.toggle("error", inspectionFailures > 0);
     } else {
-      indexingHistoryStatus.textContent = `${submissions.length} URL${submissions.length === 1 ? "" : "s"} accepted for notification. Indexed status is only shown after checking each URL.`;
+      const usageText = indexingUsage
+        ? ` Today: ${indexingUsage.used} of Google's ~200 daily requests used (automatic limit ${indexingUsage.automaticLimit}).`
+        : "";
+      indexingHistoryStatus.textContent = `${submissions.length} URL${submissions.length === 1 ? "" : "s"} accepted for notification. New vacancies are submitted automatically every hour. Indexed status is only shown after checking each URL.${usageText}`;
     }
   } catch (error) {
     indexingHistoryStatus.classList.add("error");
@@ -728,6 +737,19 @@ function renderJobs() {
     indexingStatus.className = `job-indexing-status ${jobIndexingStatus.className}`;
     indexingStatus.textContent = `Google: ${jobIndexingStatus.label}`;
     details.append(indexingStatus);
+    const quality = vacancyQualityByJobId.get(job.id);
+    if (quality?.schemaIssue) {
+      const schemaWarning = document.createElement("span");
+      schemaWarning.className = "job-indexing-status indexing-failed";
+      schemaWarning.textContent = `No job schema: ${quality.schemaIssue}`;
+      details.append(schemaWarning);
+    }
+    for (const warning of quality?.warnings ?? []) {
+      const contentWarning = document.createElement("span");
+      contentWarning.className = "job-indexing-status indexing-pending";
+      contentWarning.textContent = `Check: ${warning}`;
+      details.append(contentWarning);
+    }
 
     const actions = document.createElement("div");
     actions.className = "job-actions";

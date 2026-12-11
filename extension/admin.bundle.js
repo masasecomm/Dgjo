@@ -47313,6 +47313,16 @@
     const heading = headings.at(-1)?.[1];
     return heading ? normalizeDepartmentName(heading) : "";
   }
+  function departmentClosingDateBefore(text, position) {
+    const prefix = text.slice(0, position);
+    const heading = [...prefix.matchAll(/^\s*(?:(?:NATIONAL|PROVINCIAL)\s+)?DEPARTMENT\s+OF\s+[A-Z][A-Z0-9 &,'’()./-]{2,120}\s*$/gm)].at(-1);
+    if (!heading) return "";
+    const section = prefix.slice(heading.index);
+    const firstPost = section.search(/\bPOST\s+[A-Z0-9][A-Z0-9/\-]{0,40}\s*:/i);
+    const header = firstPost < 0 ? section : section.slice(0, firstPost);
+    const match = header.match(/\bCLOSING\s+DATE(?:\s+FOR\s+APPLICATIONS)?\b\s*[:.\u2013\u2014-]\s*([^\n]+)/i);
+    return match ? cleanText(match[1]) : "";
+  }
   function readField(text, matches, key) {
     const match = matches.find((item) => item.key === key);
     if (!match) return "";
@@ -47351,7 +47361,7 @@
     const heading = new RegExp(`^(?:(?:employment\\s+equity|target\\s+group|designated\\s+groups)\\s*[:\\-]?\\s*)?${group}(?:\\s*(?:,|;|\\/|&|\\band\\b)\\s*${group})*\\.?$`, "i");
     return heading.test(title.replace(/\s+/g, " ").trim());
   }
-  function parsePost(postNumber, body, circular, sourceUrl, pdfLinks, pageNumbers, circularPage, departmentContext) {
+  function parsePost(postNumber, body, circular, sourceUrl, pdfLinks, pageNumbers, circularPage, departmentContext, departmentClosingDate = "") {
     const text = cleanText(body);
     const links = pdfLinks.filter((link) => pageNumbers.includes(link.page) && vacancyLinkMatchesText(link, text)).map(({ label, url }) => ({ label, url }));
     const fields = fieldMatches(text);
@@ -47366,7 +47376,7 @@
     const province = cleanText(text.match(/\b(?:EASTERN CAPE|FREE STATE|GAUTENG|KWAZULU[- ]?NATAL|LIMPOPO|MPUMALANGA|NORTHERN CAPE|NORTH WEST|WESTERN CAPE)\b/i)?.[0] ?? "");
     const location = values.centre || province || "South Africa";
     const salaryText = cleanSalaryText(values.salary || values.stipend) || "Not stated in advert";
-    const closingDate = values.closingDate.split(/\n/)[0].trim();
+    const closingDate = values.closingDate.split(/\n/)[0].trim() || departmentClosingDate;
     const refNo = values.refNo.split(/\n/)[0].trim();
     const normalizedTitle = title.replace(/\s+/g, " ").trim();
     const signature = `${circular.name}|${postNumber}|${refNo}|${normalizedTitle}`.toLowerCase();
@@ -47497,7 +47507,8 @@ ${text.slice(0, 12e3)}`.match(/(?:CIRCULAR|PUBLICATION\s+NO\.?)\s*(\d{1,2})\s*(?
         links,
         pageNumbers,
         previousPageMarker ? Number(previousPageMarker[1]) : 0,
-        departmentContext
+        departmentContext,
+        departmentClosingDateBefore(normalized, match.index)
       );
       if (vacancy) vacancies.push(vacancy);
     }
@@ -47728,6 +47739,8 @@ ${text.slice(0, 12e3)}`.match(/(?:CIRCULAR|PUBLICATION\s+NO\.?)\s*(\d{1,2})\s*(?
   var indexingHistoryBusy = false;
   var selectedIndexingBusy = false;
   var indexingSubmissionsByJobId = /* @__PURE__ */ new Map();
+  var vacancyQualityByJobId = /* @__PURE__ */ new Map();
+  var indexingUsage = null;
   var submittedJobIds = /* @__PURE__ */ new Set();
   var indexingInProgress = /* @__PURE__ */ new Set();
   var indexingFailures = /* @__PURE__ */ new Map();
@@ -47890,6 +47903,8 @@ ${text.slice(0, 12e3)}`.match(/(?:CIRCULAR|PUBLICATION\s+NO\.?)\s*(\d{1,2})\s*(?
     if (!response.ok || !Array.isArray(result?.submissions)) {
       throw new Error(typeof result?.error === "string" ? result.error : `Could not load indexing history (HTTP ${response.status}).`);
     }
+    vacancyQualityByJobId = new Map((Array.isArray(result.quality) ? result.quality : []).map((item) => [item.jobId, item]));
+    indexingUsage = result.usage ?? null;
     return result.submissions;
   }
   function getIndexingStatus(jobId) {
@@ -47988,7 +48003,9 @@ ${text.slice(0, 12e3)}`.match(/(?:CIRCULAR|PUBLICATION\s+NO\.?)\s*(\d{1,2})\s*(?
       submittedCell.textContent = `${formatIndexingDate(submission.submittedAt)}${submission.submissionCount > 1 ? ` \xB7 ${submission.submissionCount} requests` : ""}`;
       const statusCell = document.createElement("td");
       statusCell.className = "indexing-status";
-      if (submission.indexStatus) {
+      if (submission.deletedAt) {
+        statusCell.textContent = `Closed \xB7 removal sent to Google ${formatIndexingDate(submission.deletedAt)}`;
+      } else if (submission.indexStatus) {
         const { verdict, coverageState, lastCrawlTime } = submission.indexStatus;
         const statusText = verdict === "PASS" ? "Indexed" : verdict === "FAIL" ? "Not indexed" : verdict === "PARTIAL" ? "Partially indexed" : verdict === "NEUTRAL" ? hasUnknownGoogleUrlStatus(submission.indexStatus) ? "Awaiting Google discovery" : "Pending Google assessment" : verdict;
         statusCell.textContent = `${statusText}${coverageState ? ` \xB7 ${coverageState}` : ""}${lastCrawlTime ? ` \xB7 Last crawled ${formatIndexingDate(lastCrawlTime)}` : ""} \xB7 Checked ${formatIndexingDate(submission.inspectedAt)}`;
@@ -48060,7 +48077,8 @@ ${text.slice(0, 12e3)}`.match(/(?:CIRCULAR|PUBLICATION\s+NO\.?)\s*(\d{1,2})\s*(?
         indexingHistoryStatus.textContent = inspectionFailures ? `Checked ${submissions.length - inspectionFailures} of ${submissions.length} URLs. ${inspectionFailures} status check${inspectionFailures === 1 ? "" : "s"} failed; try refreshing again.` : `Checked the status of all ${submissions.length} submitted URLs.`;
         indexingHistoryStatus.classList.toggle("error", inspectionFailures > 0);
       } else {
-        indexingHistoryStatus.textContent = `${submissions.length} URL${submissions.length === 1 ? "" : "s"} accepted for notification. Indexed status is only shown after checking each URL.`;
+        const usageText = indexingUsage ? ` Today: ${indexingUsage.used} of Google's ~200 daily requests used (automatic limit ${indexingUsage.automaticLimit}).` : "";
+        indexingHistoryStatus.textContent = `${submissions.length} URL${submissions.length === 1 ? "" : "s"} accepted for notification. New vacancies are submitted automatically every hour. Indexed status is only shown after checking each URL.${usageText}`;
       }
     } catch (error) {
       indexingHistoryStatus.classList.add("error");
@@ -48312,6 +48330,19 @@ ${text.slice(0, 12e3)}`.match(/(?:CIRCULAR|PUBLICATION\s+NO\.?)\s*(\d{1,2})\s*(?
       indexingStatus.className = `job-indexing-status ${jobIndexingStatus.className}`;
       indexingStatus.textContent = `Google: ${jobIndexingStatus.label}`;
       details.append(indexingStatus);
+      const quality = vacancyQualityByJobId.get(job.id);
+      if (quality?.schemaIssue) {
+        const schemaWarning = document.createElement("span");
+        schemaWarning.className = "job-indexing-status indexing-failed";
+        schemaWarning.textContent = `No job schema: ${quality.schemaIssue}`;
+        details.append(schemaWarning);
+      }
+      for (const warning of quality?.warnings ?? []) {
+        const contentWarning = document.createElement("span");
+        contentWarning.className = "job-indexing-status indexing-pending";
+        contentWarning.textContent = `Check: ${warning}`;
+        details.append(contentWarning);
+      }
       const actions = document.createElement("div");
       actions.className = "job-actions";
       const edit = document.createElement("button");

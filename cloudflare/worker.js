@@ -39,6 +39,10 @@ const AUTO_PUBLISH_SETTINGS_KEY = "dpsa-auto-publish:settings";
 const AUTO_PUBLISH_HISTORY_KEY = "dpsa-auto-publish:history";
 const MAX_AUTO_PUBLISH_HISTORY = 100;
 const GOOGLE_INDEXING_HISTORY_KEY = "google-indexing:history";
+const GOOGLE_INDEXING_QUOTA_KEY = "google-indexing:daily-usage";
+// Google's default Indexing API quota is 200 publish requests per day; keep some room for manual requests.
+const DEFAULT_AUTO_INDEXING_DAILY_LIMIT = 180;
+const MAX_AUTO_INDEXING_PER_RUN = 20;
 const ALERTS_SUBSCRIBER_PREFIX = "job-alerts:subscriber:";
 const ALERTS_VERIFY_PREFIX = "job-alerts:verify:";
 const ALERTS_UNSUBSCRIBE_PREFIX = "job-alerts:unsubscribe:";
@@ -186,8 +190,8 @@ async function getGoogleIndexingAccessToken(serviceAccountJson) {
   return tokenResult.access_token;
 }
 
-async function requestGoogleIndexing(url, env) {
-  const accessToken = await getGoogleIndexingAccessToken(env.GOOGLE_INDEXING_SERVICE_ACCOUNT_JSON);
+async function requestGoogleIndexing(url, env, type = "URL_UPDATED", existingAccessToken = "") {
+  const accessToken = existingAccessToken || await getGoogleIndexingAccessToken(env.GOOGLE_INDEXING_SERVICE_ACCOUNT_JSON);
   let response;
   try {
     response = await fetch("https://indexing.googleapis.com/v3/urlNotifications:publish", {
@@ -196,7 +200,7 @@ async function requestGoogleIndexing(url, env) {
         Authorization: "Bearer " + accessToken,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ url, type: "URL_UPDATED" })
+      body: JSON.stringify({ url, type })
     });
   } catch {
     throw new Error("Could not reach the Google Indexing API.");
@@ -723,6 +727,15 @@ async function unsubscribeFromJobAlerts(token, env) {
     }
   }
   return alertPage("You are unsubscribed", "You will no longer receive new-job alerts at this email address.");
+}
+
+// Vacancy slugs end with the circular post number, e.g. "administration-clerk-44-42-...".
+function looksLikeVacancySlug(slug) {
+  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) && /(?:^|-)\d{1,3}-\d{1,4}(?:-|$)/.test(slug);
+}
+
+function closedVacancyResponse() {
+  return htmlResponse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Vacancy closed | DPSA Government Jobs</title></head><body style="font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.5"><h1>This vacancy has closed</h1><p>This post is no longer open for applications.</p><p><a href="${SITE_URL}/#listings">Browse current government vacancies</a> or <a href="${SITE_URL}/dpsa-vacancy-circulars/">see the latest DPSA circulars</a>.</p></body></html>`, 410, "noindex");
 }
 
 function homeRedirect(path = "/") {
@@ -1422,7 +1435,7 @@ function schemaForJob(job, pageUrl) {
   const description = detailSections(job).map(([label, value]) =>
     `<p><strong>${escapeHtml(label)}:</strong></p>${vacancySectionMarkup(label, value)}`
   ).join("");
-  if (!hiringOrganization || !datePosted || !location || descriptionText.length < 100 || !job.sourceUrl) return null;
+  if (jobPostingSchemaIssue(job)) return null;
 
   const employmentTypes = {
     permanent: "OTHER",
@@ -1458,8 +1471,50 @@ function schemaForJob(job, pageUrl) {
     },
     url: pageUrl,
     ...(directApply ? { directApply: true } : {}),
-    ...(employmentType ? { employmentType } : {})
+    ...(employmentType ? { employmentType } : {}),
+    ...(baseSalarySchema(job) ? { baseSalary: baseSalarySchema(job) } : {})
   };
+}
+
+// Only salaries stated in the advert are marked up; salary-guide estimates are not.
+function baseSalarySchema(job) {
+  const figures = salaryFaqFigures(job);
+  if (!figures || figures.source !== "advert") return null;
+  const amounts = [...figures.annualAmounts].sort((a, b) => a - b);
+  const minValue = amounts[0];
+  const maxValue = amounts[amounts.length - 1];
+  return {
+    "@type": "MonetaryAmount",
+    currency: "ZAR",
+    value: {
+      "@type": "QuantitativeValue",
+      ...(minValue === maxValue ? { value: minValue } : { minValue, maxValue }),
+      unitText: "YEAR"
+    }
+  };
+}
+
+// Explains why a vacancy page gets no JobPosting markup, or returns "" when it does.
+function jobPostingSchemaIssue(job) {
+  if (!hiringOrganizationName(job)) return "Hiring department not identified";
+  if (!parseSouthAfricanDate(job.circularDate || "", false)) return "Circular date missing or unreadable";
+  if (!locationDetails(job)) return "Location not identified";
+  if (!job.sourceUrl) return "Official advert link missing";
+  const descriptionText = detailSections(job).map(([, value]) => value).join("\n\n").trim();
+  if (descriptionText.length < 100) return "Description shorter than 100 characters";
+  return "";
+}
+
+// Flags vacancy text that was probably cut off during import.
+function vacancyContentWarnings(job) {
+  const warnings = [];
+  const duties = String(job.duties ?? "").trim();
+  if (!duties) warnings.push("Duties missing");
+  else if (duties.length < 120 && /(?:following|include|includes|as follows)\s*[:.]?$/i.test(duties)) {
+    warnings.push("Duties look incomplete");
+  }
+  if (!getClosingDate(job)) warnings.push("Closing date missing");
+  return warnings;
 }
 
 function htmlResponse(content, status = 200, robots = "index, follow") {
@@ -1603,23 +1658,6 @@ function vacancyPage(job, requestUrl, jobs) {
   const province = normalizeProvince(job.province);
   const coatOfArmsPath = PROVINCE_CRESTS[province] || "/south-african-coat-of-arms.png";
   const shareImageUrl = new URL(isCircularJob ? coatOfArmsPath : "/south-african-flag.png", SITE_URL).href;
-  const articleSchema = {
-    "@context": "https://schema.org",
-    "@type": "Article",
-    headline: title,
-    description: metaDescription,
-    image: shareImageUrl,
-    mainEntityOfPage: pageUrl,
-    publisher: {
-      "@type": "Organization",
-      name: "DPSA Government Jobs",
-      url: `${SITE_URL}/`
-    },
-    ...(parseSouthAfricanDate(job.circularDate || "", false)
-      ? { datePublished: parseSouthAfricanDate(job.circularDate || "", false) }
-      : {})
-  };
-  const articleSchemaMarkup = `<script type="application/ld+json">${jsonLdScript(articleSchema)}</script>`;
   const shareLinks = {
     facebook: `https://www.facebook.com/sharer/sharer.php?${new URLSearchParams({ u: pageUrl })}`,
     twitter: `https://twitter.com/intent/tweet?${new URLSearchParams({ url: pageUrl, text: title })}`,
@@ -1651,7 +1689,6 @@ function vacancyPage(job, requestUrl, jobs) {
 <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${escapeHtml(pageTitle)}">
 <meta name="twitter:description" content="${escapeHtml(metaDescription)}"><meta name="twitter:image" content="${escapeHtml(shareImageUrl)}">
 ${schemaMarkup}
-${articleSchemaMarkup}
 ${breadcrumbJsonLd}
 ${faq.schemaMarkup}
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Jost:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -1771,9 +1808,10 @@ ${publicationDetails.map(([label, value]) => `<p class="meta"><strong>${escapeHt
 }
 
 function sitemapResponse(jobs, requestUrl) {
-  const pages = jobs.filter(job => !isExpired(job)).map(job =>
-    `  <url><loc>${escapeHtml(new URL(jobPagePath(job), requestUrl.origin).href)}</loc></url>`
-  ).join("\n");
+  const pages = jobs.filter(job => !isExpired(job)).map(job => {
+    const lastmod = parseSouthAfricanDate(job.circularDate || "", false)?.slice(0, 10);
+    return `  <url><loc>${escapeHtml(new URL(jobPagePath(job), requestUrl.origin).href)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`;
+  }).join("\n");
   return new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages}\n</urlset>`, {
     headers: {
       "Content-Type": "application/xml; charset=utf-8",
@@ -1782,9 +1820,115 @@ function sitemapResponse(jobs, requestUrl) {
   });
 }
 
+function southAfricanDay(now = Date.now()) {
+  return new Date(now + 2 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+async function readIndexingQuota(env, now = Date.now()) {
+  const day = southAfricanDay(now);
+  const saved = await env.JOBS.get(GOOGLE_INDEXING_QUOTA_KEY, "json");
+  return saved?.day === day && Number.isFinite(saved.count) ? { day, count: saved.count } : { day, count: 0 };
+}
+
+async function recordIndexingUsage(env, used, now = Date.now()) {
+  if (!used) return;
+  const quota = await readIndexingQuota(env, now);
+  await env.JOBS.put(GOOGLE_INDEXING_QUOTA_KEY, JSON.stringify({ day: quota.day, count: quota.count + used }));
+}
+
+function autoIndexingDailyLimit(env) {
+  const configured = Number(env.GOOGLE_INDEXING_DAILY_LIMIT);
+  return Number.isInteger(configured) && configured >= 0 ? configured : DEFAULT_AUTO_INDEXING_DAILY_LIMIT;
+}
+
+// Runs on the hourly cron: notifies Google about new vacancies (newest first) and
+// about vacancies that were removed, staying inside the daily Indexing API quota.
+async function runAutomaticIndexing(env, jobs, now = Date.now()) {
+  if (!env.GOOGLE_INDEXING_SERVICE_ACCOUNT_JSON || env.GOOGLE_AUTO_INDEXING === "off") {
+    return { submitted: 0, deleted: 0, skipped: "not-configured" };
+  }
+  const quota = await readIndexingQuota(env, now);
+  const budget = Math.min(MAX_AUTO_INDEXING_PER_RUN, autoIndexingDailyLimit(env) - quota.count);
+  if (budget <= 0) return { submitted: 0, deleted: 0, skipped: "daily-limit" };
+
+  const history = await env.JOBS.get(GOOGLE_INDEXING_HISTORY_KEY, "json");
+  const records = Array.isArray(history) ? history : [];
+  const recordsByUrl = new Map(records.map(record => [record.url, record]));
+  const activeJobs = jobs.filter(job => !isExpired(job, now));
+  const activeUrls = new Set(activeJobs.map(job => new URL(jobPagePath(job), WORKER_SITE_URL).href));
+
+  const newJobs = activeJobs
+    .filter(job => !jobPostingSchemaIssue(publicJob(job)))
+    .map(job => ({ job, url: new URL(jobPagePath(job), WORKER_SITE_URL).href }))
+    .filter(({ url }) => !recordsByUrl.has(url) || recordsByUrl.get(url).deletedAt)
+    .sort((a, b) =>
+      String(parseSouthAfricanDate(b.job.circularDate || "", false) ?? "").localeCompare(String(parseSouthAfricanDate(a.job.circularDate || "", false) ?? "")) ||
+      String(b.job.postNo ?? "").localeCompare(String(a.job.postNo ?? ""), undefined, { numeric: true })
+    );
+  const removedRecords = records.filter(record => !record.deletedAt && !activeUrls.has(record.url));
+  if (!newJobs.length && !removedRecords.length) return { submitted: 0, deleted: 0 };
+
+  let accessToken;
+  try {
+    accessToken = await getGoogleIndexingAccessToken(env.GOOGLE_INDEXING_SERVICE_ACCOUNT_JSON);
+  } catch (error) {
+    console.error("Automatic indexing could not authorize with Google:", error.message);
+    return { submitted: 0, deleted: 0, error: error.message };
+  }
+
+  const timestamp = new Date(now).toISOString();
+  let used = 0;
+  let submitted = 0;
+  let deleted = 0;
+  for (const { job, url } of newJobs) {
+    if (used >= budget) break;
+    used += 1;
+    try {
+      const result = await requestGoogleIndexing(url, env, "URL_UPDATED", accessToken);
+      const previous = recordsByUrl.get(url);
+      recordsByUrl.set(url, {
+        jobId: job.id,
+        title: displayJobTitle(job.title),
+        url,
+        submittedAt: timestamp,
+        notificationTime: result.urlNotificationMetadata?.latestUpdate?.notifyTime ?? null,
+        submissionCount: (previous?.submissionCount ?? 0) + 1,
+        indexStatus: null,
+        automatic: true
+      });
+      submitted += 1;
+    } catch (error) {
+      console.error(`Automatic indexing failed for ${url}:`, error.message);
+      if (/quota|rate limit|429/i.test(error.message)) break;
+    }
+  }
+  for (const record of removedRecords) {
+    if (used >= budget) break;
+    used += 1;
+    try {
+      await requestGoogleIndexing(record.url, env, "URL_DELETED", accessToken);
+      recordsByUrl.set(record.url, { ...record, deletedAt: timestamp });
+      deleted += 1;
+    } catch (error) {
+      console.error(`Automatic removal notice failed for ${record.url}:`, error.message);
+      if (/quota|rate limit|429/i.test(error.message)) break;
+    }
+  }
+
+  await recordIndexingUsage(env, used, now);
+  if (submitted || deleted) {
+    const updated = [...recordsByUrl.values()]
+      .sort((a, b) => String(b.deletedAt || b.submittedAt || "").localeCompare(String(a.deletedAt || a.submittedAt || "")))
+      .slice(0, MAX_GOOGLE_INDEXING_HISTORY);
+    await env.JOBS.put(GOOGLE_INDEXING_HISTORY_KEY, JSON.stringify(updated));
+  }
+  return { submitted, deleted };
+}
+
 export default {
-  async scheduled(_controller, env) {
-    await loadPublishedJobs(env);
+  async scheduled(controller, env) {
+    const jobs = await loadPublishedJobs(env);
+    await runAutomaticIndexing(env, jobs, controller?.scheduledTime ?? Date.now());
   },
 
   async fetch(request, env, context) {
@@ -1829,7 +1973,17 @@ export default {
       }
       if (isGoogleIndexingHistory) {
         const history = await env.JOBS.get(GOOGLE_INDEXING_HISTORY_KEY, "json");
-        return jsonResponse({ submissions: Array.isArray(history) ? history : [] });
+        const jobs = await loadPublishedJobs(env);
+        const quality = jobs.map(job => {
+          const visibleJob = publicJob(job);
+          return { jobId: job.id, schemaIssue: jobPostingSchemaIssue(visibleJob), warnings: vacancyContentWarnings(visibleJob) };
+        }).filter(item => item.schemaIssue || item.warnings.length);
+        const quota = await readIndexingQuota(env);
+        return jsonResponse({
+          submissions: Array.isArray(history) ? history : [],
+          quality,
+          usage: { day: quota.day, used: quota.count, automaticLimit: autoIndexingDailyLimit(env) }
+        });
       }
       if (!env.GOOGLE_INDEXING_SERVICE_ACCOUNT_JSON) {
         return jsonResponse({
@@ -1877,6 +2031,11 @@ export default {
       const vacancyUrl = new URL(jobPagePath(job), WORKER_SITE_URL).href;
       try {
         const result = await requestGoogleIndexing(vacancyUrl, env);
+        try {
+          await recordIndexingUsage(env, 1);
+        } catch {
+          // Usage tracking only limits automatic submissions; the manual request already succeeded.
+        }
         const metadata = result.urlNotificationMetadata;
         let historySaved = true;
         try {
@@ -2092,7 +2251,7 @@ export default {
         );
         const job = jobs[jobIndex];
         if (!job) return homeRedirect(legacyCircularRedirectTarget(url) ?? "/");
-        if (isExpired(job)) return htmlResponse("<!doctype html><html><head><meta name=\"robots\" content=\"noindex\"></head><body>This vacancy has closed. Check the official advert for current opportunities.</body></html>", 410, "noindex");
+        if (isExpired(job)) return closedVacancyResponse();
         return new Response(null, {
           status: 301,
           headers: {
@@ -2114,8 +2273,13 @@ export default {
           jobSlug(candidate) === jobId || legacyJobSlug(candidate) === jobId
         );
         const job = jobs[jobIndex];
-        if (!job) return homeRedirect(legacyCircularRedirectTarget(url) ?? "/");
-        if (isExpired(job)) return htmlResponse("<!doctype html><html><head><meta name=\"robots\" content=\"noindex\"></head><body>This vacancy has closed. Check the official advert for current opportunities.</body></html>", 410, "noindex");
+        if (!job) {
+          const legacyTarget = legacyCircularRedirectTarget(url);
+          if (legacyTarget) return homeRedirect(legacyTarget);
+          // Removed vacancies return 410 so Google drops them instead of seeing soft 404 redirects.
+          return looksLikeVacancySlug(jobId) ? closedVacancyResponse() : homeRedirect();
+        }
+        if (isExpired(job)) return closedVacancyResponse();
         if (jobId !== jobSlug(job)) {
           return new Response(null, {
             status: 301,

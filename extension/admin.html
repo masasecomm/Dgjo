@@ -82,29 +82,6 @@
       </div>
     </details>
 
-    <details class="automation-card indexing-history-card collapsible-card" id="indexing-history-panel">
-      <summary class="panel-summary">
-        <div class="automation-heading">
-          <div>
-            <h2 id="indexing-history-title">Google indexing activity</h2>
-            <p>See submitted URLs and check their actual Search Console index status. Google acceptance does not mean a page is indexed.</p>
-          </div>
-          <span id="indexing-history-summary" class="badge badge-muted">Connect to load history</span>
-        </div>
-      </summary>
-      <div class="panel-content">
-        <p id="indexing-history-status" class="automation-status" role="status" aria-live="polite">Connect to the Worker to load submitted URLs.</p>
-        <p class="indexing-help">“URL is unknown to Google” means Google has not discovered or crawled the page yet. Crawling can take days to weeks, and submitting the same URL again will not make it happen faster. Keep the page in the sitemap and check again later.</p>
-        <button id="refresh-indexing-history" class="button button-light" type="button" title="Refresh history and check the status of every tracked URL" disabled>Refresh history</button>
-        <div class="indexing-table-wrap">
-          <table class="indexing-table">
-            <thead><tr><th>Vacancy</th><th>URL</th><th>Last submitted</th><th>Google index status</th><th>Action</th></tr></thead>
-            <tbody id="indexing-history-body"><tr><td colspan="5" class="automation-empty">Connect to load Google indexing history.</td></tr></tbody>
-          </table>
-        </div>
-      </div>
-    </details>
-
     <section class="import-section" aria-labelledby="import-title">
       <div class="import-heading">
         <div>
@@ -154,6 +131,14 @@
         <div><h2 id="list-title">Published opportunities</h2><p id="job-summary">Connect to load your current listings.</p></div>
         <label class="search-box"><span class="visually-hidden">Search listings</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg><input id="job-search" type="search" placeholder="Search jobs" disabled></label>
       </div>
+      <div class="indexing-overview">
+        <div class="indexing-overview-copy">
+          <div class="indexing-overview-heading"><strong>Google indexing</strong><span id="indexing-history-summary" class="badge badge-muted">Connect to load history</span></div>
+          <p id="indexing-history-status" class="automation-status" role="status" aria-live="polite">Connect to load Google submission history.</p>
+          <p class="indexing-help">A Google notification receipt confirms submission, not indexing. “URL is unknown to Google” means Google has not discovered or crawled the page yet; crawling can take days to weeks, and repeated requests will not speed it up.</p>
+        </div>
+        <button id="refresh-indexing-history" class="button button-light" type="button" title="Refresh submitted URLs and check each URL's Google index status" disabled>Refresh indexing status</button>
+      </div>
       <div class="toolbar">
         <div class="list-controls">
           <label class="circular-filter"><span>Published circular</span><select id="circular-filter" disabled><option value="">All published posts</option></select></label>
@@ -169,6 +154,10 @@
       <div id="job-list" class="job-list" aria-live="polite">
         <div class="empty-state"><span class="empty-icon">✳</span><strong>Your job board, in one place.</strong><span>Connect to Cloudflare to view and manage published roles.</span></div>
       </div>
+      <details class="archived-indexing-activity" id="archived-indexing-activity" hidden>
+        <summary>Submitted URLs for posts no longer published <span id="archived-indexing-count"></span></summary>
+        <div id="archived-indexing-list" class="job-list"></div>
+      </details>
     </section>
   </main>
 

@@ -75,6 +75,19 @@ function departmentHeadingBefore(text, position) {
   return heading ? normalizeDepartmentName(heading) : "";
 }
 
+// DPSA circulars usually state CLOSING DATE once in each department's header, above its posts.
+// Returns that header's closing date for the department section containing `position`.
+function departmentClosingDateBefore(text, position) {
+  const prefix = text.slice(0, position);
+  const heading = [...prefix.matchAll(/^\s*(?:(?:NATIONAL|PROVINCIAL)\s+)?DEPARTMENT\s+OF\s+[A-Z][A-Z0-9 &,'’()./-]{2,120}\s*$/gm)].at(-1);
+  if (!heading) return "";
+  const section = prefix.slice(heading.index);
+  const firstPost = section.search(/\bPOST\s+[A-Z0-9][A-Z0-9/\-]{0,40}\s*:/i);
+  const header = firstPost < 0 ? section : section.slice(0, firstPost);
+  const match = header.match(/\bCLOSING\s+DATE(?:\s+FOR\s+APPLICATIONS)?\b\s*[:.\u2013\u2014-]\s*([^\n]+)/i);
+  return match ? cleanText(match[1]) : "";
+}
+
 function readField(text, matches, key) {
   const match = matches.find(item => item.key === key);
   if (!match) return "";
@@ -120,7 +133,7 @@ function isDemographicGroupHeading(title) {
   return heading.test(title.replace(/\s+/g, " ").trim());
 }
 
-function parsePost(postNumber, body, circular, sourceUrl, pdfLinks, pageNumbers, circularPage, departmentContext) {
+function parsePost(postNumber, body, circular, sourceUrl, pdfLinks, pageNumbers, circularPage, departmentContext, departmentClosingDate = "") {
   const text = cleanText(body);
   const links = pdfLinks
     .filter(link => pageNumbers.includes(link.page) && vacancyLinkMatchesText(link, text))
@@ -142,7 +155,7 @@ function parsePost(postNumber, body, circular, sourceUrl, pdfLinks, pageNumbers,
   const province = cleanText(text.match(/\b(?:EASTERN CAPE|FREE STATE|GAUTENG|KWAZULU[- ]?NATAL|LIMPOPO|MPUMALANGA|NORTHERN CAPE|NORTH WEST|WESTERN CAPE)\b/i)?.[0] ?? "");
   const location = values.centre || province || "South Africa";
   const salaryText = cleanSalaryText(values.salary || values.stipend) || "Not stated in advert";
-  const closingDate = values.closingDate.split(/\n/)[0].trim();
+  const closingDate = values.closingDate.split(/\n/)[0].trim() || departmentClosingDate;
   const refNo = values.refNo.split(/\n/)[0].trim();
   const normalizedTitle = title.replace(/\s+/g, " ").trim();
   const signature = `${circular.name}|${postNumber}|${refNo}|${normalizedTitle}`.toLowerCase();
@@ -283,7 +296,8 @@ export function parseDpsaCircular(text, { fileName = "", sourceUrl = "", links =
       links,
       pageNumbers,
       previousPageMarker ? Number(previousPageMarker[1]) : 0,
-      departmentContext
+      departmentContext,
+      departmentClosingDateBefore(normalized, match.index)
     );
     if (vacancy) vacancies.push(vacancy);
   }

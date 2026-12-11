@@ -173,3 +173,30 @@ REQUIREMENTS: A relevant degree and experience.`, { fileName: "Circular 40 of 20
   assert.equal(vacancies[1].company, "Department of Electricity and Energy");
   assert.match(vacancies[1].requirements, /A relevant degree and experience/);
 });
+
+test("posts without their own closing date use the closing date from their department header", () => {
+  const text = `DEPARTMENT OF DEFENCE
+APPLICATIONS : Department of Defence, Private Bag X367, Pretoria, 0001.
+CLOSING DATE : 22 December 2026
+NOTE : Applications must be submitted on the new Z83 form.
+OTHER POSTS
+POST 44/42 : ADMINISTRATION CLERK: PRODUCTION REF NO: DI/44/44/26
+SALARY : R237 453 per annum (Level 05)
+CENTRE : Defence Intelligence Division
+REQUIREMENTS : A minimum of Grade 12.
+DUTIES : Capture and file records.
+POST 44/43 : SECRETARY REF NO: DI/45/44/26
+SALARY : R237 453 per annum (Level 05)
+CENTRE : Defence Intelligence Division
+REQUIREMENTS : Grade 12.
+CLOSING DATE : 9 January 2027
+DEPARTMENT OF HEALTH
+APPLICATIONS : Apply online.
+OTHER POSTS
+POST 44/44 : NURSE REF NO: H/1
+REQUIREMENTS : A nursing degree.`;
+  const { vacancies } = parseDpsaCircular(text, { fileName: "PSV CIRCULAR 44 of 2026.pdf" });
+  assert.equal(vacancies.find(job => job.postNo === "44/42").closingDate, "22 December 2026");
+  assert.equal(vacancies.find(job => job.postNo === "44/43").closingDate, "9 January 2027", "a post's own closing date wins");
+  assert.equal(vacancies.find(job => job.postNo === "44/44").closingDate, "", "no date is borrowed from another department");
+});
