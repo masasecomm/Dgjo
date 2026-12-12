@@ -491,7 +491,7 @@ test("vacancy route renders unique metadata, full details and valid structured d
   assert.match(html, /<strong>Reference:<\/strong> EXAMPLE\/1/);
   assert.match(html, /<strong>Post number:<\/strong> 1\/1/);
   assert.match(html, /<strong>Published:<\/strong> <a class="circular-pill" href="https:\/\/dpsagovernmentjobs\.co\.za\/dpsa-vacancy-circulars\/circular-1-of-2099\/">Circular 1 of 2099<\/a>/);
-  assert.match(html, /<strong>Date:<\/strong> \d{1,2} [A-Za-z]+ \d{4}/);
+  assert.match(html, /<strong>Circular date:<\/strong> \d{1,2} [A-Za-z]+ \d{4}/);
   assert.match(html, /<strong>Page on Circular:<\/strong> Page 3/);
   assert.match(html, /Read\/Download the official vacancy advert on <a href="https:\/\/www\.dpsa\.gov\.za\/example\.pdf"[^>]*>Circular 1 of 2099<\/a>/);
   assert.doesNotMatch(html, /Read the official vacancy advert or circular|View official advert|Published in Circular/);
@@ -1047,7 +1047,7 @@ test("legacy DPSA records use verified facts and emit JobPosting markup when the
   assert.equal(pageResponse.status, 200);
   assert.match(html, /The Department of Employment and Labour invites applications/);
   assert.match(html, /<strong>Published:<\/strong> <a class="circular-pill" href="https:\/\/dpsagovernmentjobs\.co\.za\/dpsa-vacancy-circulars\/circular-41-of-2026\/">Circular 41 of 2026<\/a>/);
-  assert.match(html, /<strong>Date:<\/strong> 13 November 2026/);
+  assert.match(html, /<strong>Circular date:<\/strong> 13 November 2026/);
   assert.match(html, /<strong>Page on Circular:<\/strong> Page 17/);
   assert.match(html, /Read\/Download the official vacancy advert on <a href="https:\/\/www\.dpsa\.gov\.za\/dpsa2g\/documents\/vacancies\/2026\/PSV%20CIRCULAR%2041%20of%202026\.pdf"[^>]*>Circular 41 of 2026<\/a>/);
   assert.equal(html.split("https://www.dpsa.gov.za/dpsa2g/documents/vacancies/2026/PSV%20CIRCULAR%2041%20of%202026.pdf").length - 1, 1);
@@ -1504,4 +1504,139 @@ test("salary ranges are marked up as yearly minimum and maximum, but salary-guid
   const guidePosting = [...guideHtml.matchAll(/<script type="application\/ld\+json">([^<]+)<\/script>/g)]
     .map(([, data]) => JSON.parse(data)).find(data => data["@type"] === "JobPosting");
   assert.equal(guidePosting.baseSalary, undefined);
+});
+
+function putJobs(env, jobs) {
+  return worker.fetch(new Request("https://jobs.example/api/jobs", {
+    method: "PUT",
+    headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+    body: JSON.stringify(jobs)
+  }), env, { waitUntil() {} });
+}
+
+function jobPostingFrom(html) {
+  return [...html.matchAll(/<script type="application\/ld\+json">([^<]+)<\/script>/g)]
+    .map(([, data]) => JSON.parse(data)).find(data => data["@type"] === "JobPosting");
+}
+
+test("a vacancy's posted date is the day it was published, not the circular date", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-12T08:30:00Z") });
+  const job = makeJob({ circularDate: "4 December 2026" });
+  const env = createEnv([]);
+  assert.equal((await putJobs(env, [job])).status, 200);
+  const [saved] = await env.JOBS.get("published-jobs", "json");
+  assert.equal(saved.publishedAt, "2026-12-12T08:30:00.000Z");
+
+  const html = await (await worker.fetch(new Request(`https://jobs.example${jobPagePath(saved)}`), env)).text();
+  assert.equal(jobPostingFrom(html).datePosted, "2026-12-12T10:30:00+02:00");
+  assert.match(html, /<strong>Posted on this site:<\/strong> 12 December 2026/);
+  assert.match(html, /<strong>Circular date:<\/strong> 4 December 2026/);
+  const sitemap = await (await worker.fetch(new Request("https://jobs.example/sitemap.xml"), env)).text();
+  assert.match(sitemap, /<lastmod>2026-12-12<\/lastmod>/);
+});
+
+test("republishing keeps each vacancy's original posted date and only stamps new ones", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-05T06:00:00Z") });
+  const first = makeJob();
+  const env = createEnv([]);
+  await putJobs(env, [first]);
+
+  t.mock.timers.setTime(Date.parse("2026-12-12T06:00:00Z"));
+  const second = makeJob({ id: "second-job", postNo: "1/2", refNo: "EXAMPLE/2" });
+  // The admin extension may send the job back without the field; the worker must restore it.
+  await putJobs(env, [first, second]);
+  const saved = await env.JOBS.get("published-jobs", "json");
+  assert.equal(saved.find(job => job.id === first.id).publishedAt, "2026-12-05T06:00:00.000Z");
+  assert.equal(saved.find(job => job.id === second.id).publishedAt, "2026-12-12T06:00:00.000Z");
+});
+
+test("vacancies saved before posting dates existed are stamped once when first loaded", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-12T06:00:00Z") });
+  const legacy = makeJob({ circularDate: "4 December 2026" });
+  const env = createEnv([legacy]);
+  await worker.fetch(new Request("https://jobs.example/sitemap.xml"), env);
+  const [saved] = await env.JOBS.get("published-jobs", "json");
+  assert.equal(saved.publishedAt, "2026-12-12T06:00:00.000Z");
+
+  t.mock.timers.setTime(Date.parse("2026-12-20T06:00:00Z"));
+  const reloadedEnv = createEnv(await env.JOBS.get("published-jobs", "json"));
+  await worker.fetch(new Request("https://jobs.example/sitemap.xml"), reloadedEnv);
+  assert.equal((await reloadedEnv.JOBS.get("published-jobs", "json"))[0].publishedAt, "2026-12-12T06:00:00.000Z");
+});
+
+function hubJobs(count) {
+  return Array.from({ length: count }, (_, index) => makeJob({
+    id: `hub-job-${index}`,
+    title: `HUB POST ${index}`,
+    postNo: `1/${index + 1}`,
+    refNo: `HUB/${index + 1}`,
+    publishedAt: new Date(Date.UTC(2026, 11, 1, 6, 0, 0) + index * 60000).toISOString()
+  }));
+}
+
+async function getPage(env, path) {
+  return worker.fetch(new Request(`https://jobs.example${path}`), env);
+}
+
+test("hub pages list every vacancy with plain links, grouped by circular, department and province", async () => {
+  const jobs = [
+    ...hubJobs(3),
+    makeJob({ id: "other", title: "OTHER POST", company: "Department of Education", province: "Gauteng", circularName: "Circular 2 of 2099", postNo: "2/1", refNo: "OTH/1", publishedAt: "2026-12-10T06:00:00.000Z" }),
+    makeJob({ id: "closed", title: "CLOSED POST", postNo: "1/99", refNo: "CLS/1", closingDate: "1 January 2020", posted: "Closing date: 1 January 2020" })
+  ];
+  const env = createEnv(jobs);
+
+  const index = await getPage(env, "/circulars/");
+  assert.equal(index.status, 200);
+  const indexHtml = await index.text();
+  assert.match(indexHtml, /href="https:\/\/jobs\.example\/circulars\/circular-1-of-2099\/"/);
+  assert.match(indexHtml, /3 current vacancies/);
+  assert.match(indexHtml, /href="https:\/\/jobs\.example\/circulars\/circular-2-of-2099\/"/);
+
+  const circular = await (await getPage(env, "/circulars/circular-1-of-2099/")).text();
+  assert.match(circular, /<h1>Circular 1 of 2099 vacancies<\/h1>/);
+  assert.match(circular, /<link rel="canonical" href="https:\/\/jobs\.example\/circulars\/circular-1-of-2099\/">/);
+  assert.equal((circular.match(/<li><a href="https:\/\/jobs\.example\/hub-post-/g) ?? []).length, 3);
+  assert.ok(!/CLOSED POST|Closed Post/i.test(circular), "closed vacancies are not listed");
+  assert.ok(circular.indexOf("Hub Post 2") < circular.indexOf("Hub Post 0"), "newest posted vacancies come first");
+
+  assert.match(await (await getPage(env, "/departments/department-of-education/")).text(), /Other Post/);
+  assert.match(await (await getPage(env, "/provinces/gauteng/")).text(), /Government vacancies in Gauteng/);
+  assert.equal((await getPage(env, "/provinces/atlantis/")).status, 404);
+});
+
+test("long hub pages are paginated with crawlable previous and next links", async () => {
+  const env = createEnv(hubJobs(120));
+  const first = await (await getPage(env, "/circulars/circular-1-of-2099/")).text();
+  assert.equal((first.match(/<li><a href=/g) ?? []).length, 100);
+  assert.match(first, /<link rel="next" href="https:\/\/jobs\.example\/circulars\/circular-1-of-2099\/page\/2\/">/);
+  assert.match(first, /Page 1 of 2/);
+
+  const second = await (await getPage(env, "/circulars/circular-1-of-2099/page/2/")).text();
+  assert.equal((second.match(/<li><a href=/g) ?? []).length, 20);
+  assert.match(second, /<link rel="prev" href="https:\/\/jobs\.example\/circulars\/circular-1-of-2099\/">/);
+  assert.match(second, /<link rel="canonical" href="https:\/\/jobs\.example\/circulars\/circular-1-of-2099\/page\/2\/">/);
+
+  assert.equal((await getPage(env, "/circulars/circular-1-of-2099/page/3/")).status, 404);
+  const pageOne = await getPage(env, "/circulars/circular-1-of-2099/page/1/");
+  assert.equal(pageOne.status, 301);
+  assert.equal(pageOne.headers.get("Location"), "https://jobs.example/circulars/circular-1-of-2099/");
+  const noSlash = await getPage(env, "/circulars/circular-1-of-2099");
+  assert.equal(noSlash.status, 301);
+});
+
+test("the sitemap lists hub pages and every vacancy page links back to its hubs", async () => {
+  const jobs = hubJobs(2);
+  const env = createEnv(jobs);
+  const sitemap = await (await getPage(env, "/sitemap.xml")).text();
+  for (const path of ["/circulars/", "/circulars/circular-1-of-2099/", "/departments/", "/departments/department-of-health/", "/provinces/", "/provinces/limpopo/"]) {
+    assert.ok(sitemap.includes(`<loc>https://jobs.example${path}</loc>`), `${path} is in the sitemap`);
+  }
+  assert.match(sitemap, /<loc>https:\/\/jobs\.example\/circulars\/circular-1-of-2099\/<\/loc><lastmod>2026-12-01<\/lastmod>/);
+
+  const html = await (await getPage(env, jobPagePath(jobs[0]))).text();
+  assert.match(html, /<nav class="hub-links"/);
+  assert.match(html, /href="https:\/\/jobs\.example\/circulars\/circular-1-of-2099\/"/);
+  assert.match(html, /href="https:\/\/jobs\.example\/departments\/department-of-health\/"/);
+  assert.match(html, /href="https:\/\/jobs\.example\/provinces\/limpopo\/"/);
 });

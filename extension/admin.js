@@ -42,7 +42,9 @@ const forgetButton = document.querySelector("#forget-credentials");
 const autoPublishToggle = document.querySelector("#auto-publish-toggle");
 const autoPublishStatus = document.querySelector("#auto-publish-status");
 const autoPublishHistory = document.querySelector("#auto-publish-history");
-const indexingHistoryBody = document.querySelector("#indexing-history-body");
+const archivedIndexingActivity = document.querySelector("#archived-indexing-activity");
+const archivedIndexingList = document.querySelector("#archived-indexing-list");
+const archivedIndexingCount = document.querySelector("#archived-indexing-count");
 const indexingHistoryStatus = document.querySelector("#indexing-history-status");
 const indexingHistorySummary = document.querySelector("#indexing-history-summary");
 const refreshIndexingHistoryButton = document.querySelector("#refresh-indexing-history");
@@ -343,137 +345,178 @@ function formatIndexingDate(value) {
     : date.toLocaleString("en-ZA", { timeZone: "Africa/Johannesburg", dateStyle: "medium", timeStyle: "short" }) + " SAST";
 }
 
-function renderIndexingHistory(submissions) {
-  indexingSubmissionsByJobId = new Map(submissions.map(submission => [submission.jobId, submission]));
-  for (const submission of submissions) submittedJobIds.delete(submission.jobId);
-  indexingHistorySummary.textContent = `${submissions.length} URL${submissions.length === 1 ? "" : "s"} submitted`;
-  indexingHistorySummary.classList.toggle("badge-connected", submissions.length > 0);
-  indexingHistorySummary.classList.toggle("badge-muted", submissions.length === 0);
-  indexingHistoryBody.replaceChildren();
-  if (!submissions.length) {
-    const row = document.createElement("tr");
-    const cell = document.createElement("td");
-    cell.colSpan = 5;
-    cell.className = "automation-empty";
-    cell.textContent = "No requests have been recorded yet. Successful requests made after this feature is deployed will appear here.";
-    row.append(cell);
-    indexingHistoryBody.append(row);
-    return;
+function indexingStatusDetail(submission) {
+  if (!submission) return "";
+  if (submission.deletedAt) return `Closed · removal sent to Google ${formatIndexingDate(submission.deletedAt)}`;
+  const parts = [
+    submission.notificationTime
+      ? `Google received ${formatIndexingDate(submission.notificationTime)}`
+      : "Google receipt timestamp unavailable"
+  ];
+  if (submission.automatic) parts.push("submitted automatically");
+  if (submission.submissionCount > 1) parts.push(`${submission.submissionCount} requests`);
+  const status = submission.indexStatus;
+  if (status) {
+    if (status.coverageState) parts.push(status.coverageState);
+    if (status.lastCrawlTime) parts.push(`last crawled ${formatIndexingDate(status.lastCrawlTime)}`);
+    if (submission.inspectedAt) parts.push(`checked ${formatIndexingDate(submission.inspectedAt)}`);
   }
-  for (const submission of submissions) {
-    const row = document.createElement("tr");
-    const titleCell = document.createElement("td");
-    titleCell.textContent = submission.title || "Vacancy";
-    const urlCell = document.createElement("td");
+  return parts.join(" · ");
+}
+
+function checkStatusButton(url) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "check-indexing-status";
+  button.textContent = "Check status";
+  button.disabled = !adminToken || indexingHistoryBusy;
+  button.addEventListener("click", () => refreshIndexingHistory({ inspectUrl: url }));
+  return button;
+}
+
+// Adds the permalink, Google status, receipt details and content warnings to a job card.
+function appendJobIndexingInfo(details, actions, job) {
+  const permalink = document.createElement("a");
+  permalink.className = "job-permalink";
+  permalink.href = new URL(jobPagePath(job), PUBLISHED_SITE_ORIGIN).href;
+  permalink.target = "_blank";
+  permalink.rel = "noopener noreferrer";
+  permalink.textContent = permalink.href;
+  details.append(permalink);
+
+  const indexingStatus = document.createElement("span");
+  const jobIndexingStatus = getIndexingStatus(job.id);
+  indexingStatus.className = `job-indexing-status ${jobIndexingStatus.className}`;
+  indexingStatus.textContent = `Google: ${jobIndexingStatus.label}`;
+  details.append(indexingStatus);
+
+  const submission = indexingSubmissionsByJobId.get(job.id);
+  if (submission) {
+    const meta = document.createElement("p");
+    meta.className = "job-indexing-meta";
+    meta.textContent = indexingStatusDetail(submission);
+    details.append(meta);
+    actions.append(checkStatusButton(submission.url));
+  }
+
+  const quality = vacancyQualityByJobId.get(job.id);
+  if (quality?.schemaIssue) {
+    const schemaWarning = document.createElement("span");
+    schemaWarning.className = "job-indexing-status indexing-failed";
+    schemaWarning.textContent = `No job schema: ${quality.schemaIssue}`;
+    details.append(schemaWarning);
+  }
+  for (const warning of quality?.warnings ?? []) {
+    const contentWarning = document.createElement("span");
+    contentWarning.className = "job-indexing-status indexing-pending";
+    contentWarning.textContent = `Check: ${warning}`;
+    details.append(contentWarning);
+  }
+}
+
+// Lists submitted URLs whose vacancies are no longer published (closed or removed).
+function renderArchivedIndexingHistory(submissions) {
+  if (!archivedIndexingActivity || !archivedIndexingList) return;
+  const publishedIds = new Set(jobs.map(job => job.id));
+  const archived = submissions.filter(submission => !publishedIds.has(submission.jobId));
+  archivedIndexingList.replaceChildren();
+  archivedIndexingActivity.hidden = archived.length === 0;
+  if (archivedIndexingCount) archivedIndexingCount.textContent = archived.length ? `(${archived.length})` : "";
+  for (const submission of archived) {
+    const card = document.createElement("article");
+    card.className = "job-card archived-job-card";
+    const details = document.createElement("div");
+    details.className = "job-details";
+    const title = document.createElement("h3");
+    title.textContent = submission.title || "Vacancy";
     const link = document.createElement("a");
-    link.className = "indexing-url";
+    link.className = "job-permalink";
     link.href = submission.url;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.textContent = submission.url;
-    urlCell.append(link);
-    const submittedCell = document.createElement("td");
-    submittedCell.textContent = `${formatIndexingDate(submission.submittedAt)}${submission.submissionCount > 1 ? ` · ${submission.submissionCount} requests` : ""}`;
-    const statusCell = document.createElement("td");
-    statusCell.className = "indexing-status";
-    if (submission.deletedAt) {
-      statusCell.textContent = `Closed · removal sent to Google ${formatIndexingDate(submission.deletedAt)}`;
-    } else if (submission.indexStatus) {
-      const { verdict, coverageState, lastCrawlTime } = submission.indexStatus;
-      const statusText = verdict === "PASS" ? "Indexed"
-        : verdict === "FAIL" ? "Not indexed"
-          : verdict === "PARTIAL" ? "Partially indexed"
-            : verdict === "NEUTRAL" ? hasUnknownGoogleUrlStatus(submission.indexStatus)
-              ? "Awaiting Google discovery"
-              : "Pending Google assessment"
-              : verdict;
-      statusCell.textContent = `${statusText}${coverageState ? ` · ${coverageState}` : ""}${lastCrawlTime ? ` · Last crawled ${formatIndexingDate(lastCrawlTime)}` : ""} · Checked ${formatIndexingDate(submission.inspectedAt)}`;
-      statusCell.classList.toggle("indexed", verdict === "PASS");
-      statusCell.classList.toggle("not-indexed", verdict === "FAIL");
-    } else {
-      statusCell.textContent = "Not checked";
-    }
-    const actionCell = document.createElement("td");
-    const inspectButton = document.createElement("button");
-    inspectButton.className = "button button-light";
-    inspectButton.type = "button";
-    inspectButton.textContent = "Check status";
-    inspectButton.addEventListener("click", async () => {
-      if (indexingHistoryBusy) return;
-      inspectButton.disabled = true;
-      inspectButton.textContent = "Checking…";
-      indexingHistoryStatus.classList.remove("error");
-      indexingHistoryStatus.textContent = `Checking Google index status for ${submission.url}…`;
-      try {
-        await inspectIndexingUrl(submission.url);
-        const refreshed = await requestIndexingHistory();
-        renderIndexingHistory(refreshed);
-        renderJobs();
-        indexingHistoryStatus.textContent = "Google Search Console status updated. This shows Google's last inspection result, not a guarantee of future indexing.";
-      } catch (error) {
-        indexingHistoryStatus.classList.add("error");
-        indexingHistoryStatus.textContent = `Could not check Google index status: ${error.message}`;
-        inspectButton.disabled = false;
-        inspectButton.textContent = "Check status";
-      }
-    });
-    actionCell.append(inspectButton);
-    row.append(titleCell, urlCell, submittedCell, statusCell, actionCell);
-    indexingHistoryBody.append(row);
+    const meta = document.createElement("p");
+    meta.className = "job-indexing-meta";
+    meta.textContent = indexingStatusDetail(submission);
+    details.append(title, link, meta);
+    const actions = document.createElement("div");
+    actions.className = "job-actions";
+    if (!submission.deletedAt) actions.append(checkStatusButton(submission.url));
+    card.append(details, actions);
+    archivedIndexingList.append(card);
   }
 }
 
-async function refreshIndexingHistory({ inspectAll = false } = {}) {
+function renderIndexingHistory(submissions) {
+  indexingSubmissionsByJobId = new Map(submissions.map(submission => [submission.jobId, submission]));
+  for (const submission of submissions) submittedJobIds.delete(submission.jobId);
+  const active = submissions.filter(submission => !submission.deletedAt).length;
+  indexingHistorySummary.textContent = `${active} URL${active === 1 ? "" : "s"} submitted`;
+  indexingHistorySummary.classList.toggle("badge-connected", active > 0);
+  indexingHistorySummary.classList.toggle("badge-muted", active === 0);
+  renderArchivedIndexingHistory(submissions);
+}
+
+function setIndexingButtonsDisabled(disabled) {
+  refreshIndexingHistoryButton.disabled = disabled || !adminToken;
+  document.querySelectorAll(".check-indexing-status").forEach(button => {
+    button.disabled = disabled || !adminToken;
+  });
+}
+
+async function refreshIndexingHistory({ inspectAll = false, inspectUrl } = {}) {
   if (!apiUrl || !adminToken) return;
   if (indexingHistoryBusy) return;
   indexingHistoryBusy = true;
-  refreshIndexingHistoryButton.disabled = true;
-  indexingHistoryBody.querySelectorAll("button").forEach(button => {
-    button.disabled = true;
-  });
+  setIndexingButtonsDisabled(true);
   indexingHistoryStatus.classList.remove("error");
-  indexingHistoryStatus.textContent = "Loading Google indexing history…";
+  indexingHistoryStatus.textContent = inspectUrl ? `Checking Google index status for ${inspectUrl}…` : "Loading Google indexing history…";
   try {
     let submissions = await requestIndexingHistory();
+    const inspectionUrls = inspectAll
+      ? submissions.filter(submission => !submission.deletedAt).map(submission => submission.url)
+      : inspectUrl ? [inspectUrl] : [];
     let inspectionFailures = 0;
-    if (inspectAll && submissions.length) {
-      for (const [index, submission] of submissions.entries()) {
-        refreshIndexingHistoryButton.textContent = `Checking ${index + 1} of ${submissions.length}…`;
-        indexingHistoryStatus.textContent = `Checking Google index status for URL ${index + 1} of ${submissions.length}: ${submission.url}`;
-        try {
-          await inspectIndexingUrl(submission.url);
-        } catch (error) {
-          inspectionFailures += 1;
-          console.error(`Could not check Google index status for ${submission.url}:`, error);
-        }
+    for (const [index, url] of inspectionUrls.entries()) {
+      if (inspectAll) {
+        refreshIndexingHistoryButton.textContent = `Checking ${index + 1} of ${inspectionUrls.length}…`;
+        indexingHistoryStatus.textContent = `Checking Google index status for URL ${index + 1} of ${inspectionUrls.length}: ${url}`;
       }
-      submissions = await requestIndexingHistory();
+      try {
+        await inspectIndexingUrl(url);
+      } catch (error) {
+        inspectionFailures += 1;
+        console.error(`Could not check Google index status for ${url}:`, error);
+      }
     }
+    if (inspectionUrls.length) submissions = await requestIndexingHistory();
     renderIndexingHistory(submissions);
     renderJobs();
+    const usageText = indexingUsage
+      ? ` Today: ${indexingUsage.used} of Google's ~200 daily requests used (automatic limit ${indexingUsage.automaticLimit}).`
+      : "";
     if (!submissions.length) {
-      indexingHistoryStatus.textContent = "No requests have been recorded yet. Successful requests made after this feature is deployed will appear here.";
+      indexingHistoryStatus.textContent = `No URLs submitted yet. New vacancies are submitted automatically every hour.${usageText}`;
     } else if (inspectAll) {
       indexingHistoryStatus.textContent = inspectionFailures
-        ? `Checked ${submissions.length - inspectionFailures} of ${submissions.length} URLs. ${inspectionFailures} status check${inspectionFailures === 1 ? "" : "s"} failed; try refreshing again.`
+        ? `Checked ${inspectionUrls.length - inspectionFailures} of ${inspectionUrls.length} URLs. ${inspectionFailures} status check${inspectionFailures === 1 ? "" : "s"} failed; try refreshing again.`
         : `Checked the status of all ${submissions.length} submitted URLs.`;
       indexingHistoryStatus.classList.toggle("error", inspectionFailures > 0);
+    } else if (inspectUrl) {
+      indexingHistoryStatus.classList.toggle("error", inspectionFailures > 0);
+      indexingHistoryStatus.textContent = inspectionFailures
+        ? `Could not check Google index status for ${inspectUrl}.`
+        : "Google Search Console status updated. This shows Google's last inspection result, not a guarantee of future indexing.";
     } else {
-      const usageText = indexingUsage
-        ? ` Today: ${indexingUsage.used} of Google's ~200 daily requests used (automatic limit ${indexingUsage.automaticLimit}).`
-        : "";
-      indexingHistoryStatus.textContent = `${submissions.length} URL${submissions.length === 1 ? "" : "s"} accepted for notification. New vacancies are submitted automatically every hour. Indexed status is only shown after checking each URL.${usageText}`;
+      indexingHistoryStatus.textContent = `${submissions.length} URL${submissions.length === 1 ? "" : "s"} accepted for notification. New vacancies are submitted automatically every hour.${usageText}`;
     }
   } catch (error) {
     indexingHistoryStatus.classList.add("error");
     indexingHistoryStatus.textContent = `Could not load Google indexing history: ${error.message}`;
   } finally {
     indexingHistoryBusy = false;
-    refreshIndexingHistoryButton.textContent = "Refresh history";
-    refreshIndexingHistoryButton.disabled = !adminToken;
-    indexingHistoryBody.querySelectorAll("button").forEach(button => {
-      button.disabled = false;
-    });
+    refreshIndexingHistoryButton.textContent = "Refresh indexing status";
+    setIndexingButtonsDisabled(false);
   }
 }
 
@@ -732,27 +775,10 @@ function renderJobs() {
       metadata.append(location);
     }
     details.append(title, metadata);
-    const indexingStatus = document.createElement("span");
-    const jobIndexingStatus = getIndexingStatus(job.id);
-    indexingStatus.className = `job-indexing-status ${jobIndexingStatus.className}`;
-    indexingStatus.textContent = `Google: ${jobIndexingStatus.label}`;
-    details.append(indexingStatus);
-    const quality = vacancyQualityByJobId.get(job.id);
-    if (quality?.schemaIssue) {
-      const schemaWarning = document.createElement("span");
-      schemaWarning.className = "job-indexing-status indexing-failed";
-      schemaWarning.textContent = `No job schema: ${quality.schemaIssue}`;
-      details.append(schemaWarning);
-    }
-    for (const warning of quality?.warnings ?? []) {
-      const contentWarning = document.createElement("span");
-      contentWarning.className = "job-indexing-status indexing-pending";
-      contentWarning.textContent = `Check: ${warning}`;
-      details.append(contentWarning);
-    }
 
     const actions = document.createElement("div");
     actions.className = "job-actions";
+    appendJobIndexingInfo(details, actions, job);
     const edit = document.createElement("button");
     edit.type = "button";
     edit.textContent = "Edit";

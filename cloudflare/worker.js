@@ -88,7 +88,7 @@ const VERIFIED_CIRCULAR_FACTS = new Map([
   }]
 ]);
 const OPTIONAL_TEXT_FIELDS = new Map([
-  ["circularName", 160], ["circularDate", 80], ["circularPage", 20], ["postNo", 80], ["refNo", 160],
+  ["circularName", 160], ["circularDate", 80], ["publishedAt", 40], ["circularPage", 20], ["postNo", 80], ["refNo", 160],
   ["province", 80], ["natureOfAppointment", 160], ["branch", 6000],
   ["chiefDirectorate", 6000], ["directorate", 6000], ["cluster", 6000],
   ["level", 160], ["centre", 6000], ["closingDate", 120],
@@ -940,6 +940,44 @@ function isExpired(job, now = Date.now()) {
   return closingDate !== null && Date.parse(closingDate) < now;
 }
 
+// The date a vacancy was posted on this site (not the date of the DPSA circular).
+function validPublishedAt(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value) && !Number.isNaN(Date.parse(value)) ? value : "";
+}
+
+// Keeps the original posting date of jobs that were already published and stamps new jobs with now.
+function stampPublishedAt(jobs, previousJobs = [], now = Date.now()) {
+  const previousById = new Map(previousJobs.map(job => [job.id, validPublishedAt(job.publishedAt)]));
+  const stamp = new Date(now).toISOString();
+  let changed = false;
+  const stamped = jobs.map(job => {
+    const publishedAt = previousById.get(job.id) || validPublishedAt(job.publishedAt) || stamp;
+    if (job.publishedAt === publishedAt) return job;
+    changed = true;
+    return { ...job, publishedAt };
+  });
+  return { jobs: stamped, changed };
+}
+
+function publishedDate(job) {
+  const publishedAt = validPublishedAt(job.publishedAt);
+  if (!publishedAt) return "";
+  return new Date(Date.parse(publishedAt) + 2 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function publishedDateTime(job) {
+  const publishedAt = validPublishedAt(job.publishedAt);
+  if (!publishedAt) return "";
+  return `${new Date(Date.parse(publishedAt) + 2 * 60 * 60 * 1000).toISOString().slice(0, 19)}+02:00`;
+}
+
+function formatPublishedDate(job) {
+  const date = publishedDate(job);
+  if (!date) return "";
+  const [year, month, day] = date.split("-").map(Number);
+  return `${day} ${["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][month - 1]} ${year}`;
+}
+
 function prunePublishedJobs(jobs, now = Date.now()) {
   const expiredJobs = [];
   const activeJobs = [];
@@ -972,7 +1010,10 @@ async function loadPublishedJobs(env) {
   const savedJobs = await env.JOBS.get(JOBS_KEY, "json");
   const sourceJobs = savedJobs ?? defaultJobs;
   const cleaned = prunePublishedJobs(sourceJobs);
-  if (savedJobs && cleaned.changed) {
+  // Vacancies saved before posting dates existed get the date this site first saw them.
+  const stamped = savedJobs ? stampPublishedAt(cleaned.jobs) : { jobs: cleaned.jobs, changed: false };
+  cleaned.jobs = stamped.jobs;
+  if (savedJobs && (cleaned.changed || stamped.changed)) {
     await env.JOBS.put(JOBS_KEY, JSON.stringify(cleaned.jobs));
   }
   cachePublishedJobs(env, cleaned.jobs);
@@ -1427,7 +1468,7 @@ function vacancySectionMarkup(label, value) {
 }
 
 function schemaForJob(job, pageUrl) {
-  const datePosted = parseSouthAfricanDate(job.circularDate || "", false);
+  const datePosted = publishedDateTime(job);
   const validThrough = getClosingDate(job);
   const hiringOrganization = hiringOrganizationName(job);
   const location = locationDetails(job);
@@ -1497,7 +1538,7 @@ function baseSalarySchema(job) {
 // Explains why a vacancy page gets no JobPosting markup, or returns "" when it does.
 function jobPostingSchemaIssue(job) {
   if (!hiringOrganizationName(job)) return "Hiring department not identified";
-  if (!parseSouthAfricanDate(job.circularDate || "", false)) return "Circular date missing or unreadable";
+  if (!publishedDateTime(job)) return "Posting date missing";
   if (!locationDetails(job)) return "Location not identified";
   if (!job.sourceUrl) return "Official advert link missing";
   const descriptionText = detailSections(job).map(([, value]) => value).join("\n\n").trim();
@@ -1634,7 +1675,8 @@ function vacancyPage(job, requestUrl, jobs) {
     .join("");
   const publicationDetails = [
     circularName && ["Published", circularName],
-    job.circularDate && ["Date", job.circularDate],
+    formatPublishedDate(job) && ["Posted on this site", formatPublishedDate(job)],
+    job.circularDate && ["Circular date", job.circularDate],
     circularPage && ["Page on Circular", `Page ${circularPage}`]
   ].filter(Boolean);
   const officialCircularLink = typeof job.sourceUrl === "string" && /^https:\/\//i.test(job.sourceUrl)
@@ -1790,7 +1832,7 @@ ${publicationDetails.map(([label, value]) => `<p class="meta"><strong>${escapeHt
 <a class="post-share-link" href="${escapeHtml(shareLinks.pinterest)}" target="_blank" rel="noopener noreferrer" aria-label="Share on Pinterest"><img class="post-share-icon" src="${SITE_URL}/footer-pinterest.svg" alt="Pinterest">Pinterest</a>
 </nav></section>
 <p class="important"><strong>Important:</strong> Confirm the department, eligibility, closing date and submission instructions in the official advert.</p></div>
-</article>${highlightMarkupText(faq.markup, searchTerm)}${relatedJobsMarkup(job, jobs, requestUrl.origin, searchTerm)}</main>
+</article>${highlightMarkupText(faq.markup, searchTerm)}${hubLinksMarkup(job, jobs, requestUrl.origin)}${relatedJobsMarkup(job, jobs, requestUrl.origin, searchTerm)}</main>
 <footer class="site-footer"><div class="shell">
 <div class="footer-main">
 <div class="footer-contact"><a class="brand" href="${SITE_URL}/" aria-label="DPSA Government Jobs home"><img src="${SITE_URL}/south-african-flag.png" width="40" height="40" alt="South African flag" decoding="async"><span class="brand-copy"><span class="brand-title">DPSA</span><span class="brand-subtitle">Government Jobs</span></span></a>
@@ -1807,12 +1849,207 @@ ${publicationDetails.map(([label, value]) => `<p class="meta"><strong>${escapeHt
 </div></footer></body></html>`);
 }
 
+// ---------------------------------------------------------------------------
+// Hub pages: plain-HTML listings that link to every vacancy so Google can find
+// them by following links (by circular, department and province).
+// ---------------------------------------------------------------------------
+const HUB_PAGE_SIZE = 100;
+const HUB_KINDS = {
+  circulars: {
+    title: "DPSA circulars",
+    noun: "circular",
+    groupName: job => canonicalCircularName(job.circularName),
+    heading: name => `${name} vacancies`,
+    lead: (name, count) => `All ${count} current vacancies published in ${name}, with salary, closing date and how to apply.`
+  },
+  departments: {
+    title: "Departments",
+    noun: "department",
+    groupName: job => hiringOrganizationName(job),
+    heading: name => `${name} vacancies`,
+    lead: (name, count) => `Current vacancies at ${name}: ${count} posts with salary, closing date and how to apply.`
+  },
+  provinces: {
+    title: "Provinces",
+    noun: "province",
+    groupName: job => normalizeProvince(job.province) || "",
+    heading: name => `Government vacancies in ${name}`,
+    lead: (name, count) => `Current government vacancies in ${name}: ${count} posts with salary, closing date and how to apply.`
+  }
+};
+
+function hubPath(kind, slug = "", page = 1) {
+  if (!slug) return `/${kind}/`;
+  return page > 1 ? `/${kind}/${slug}/page/${page}/` : `/${kind}/${slug}/`;
+}
+
+function hubGroups(kind, jobs, now = Date.now()) {
+  const config = HUB_KINDS[kind];
+  const groups = new Map();
+  for (const sourceJob of jobs) {
+    if (isExpired(sourceJob, now)) continue;
+    const job = publicJob(sourceJob);
+    const name = String(config.groupName(job) ?? "").trim();
+    const slug = slugifyJobPart(name);
+    if (!name || !slug) continue;
+    if (!groups.has(slug)) groups.set(slug, { name, slug, jobs: [] });
+    groups.get(slug).jobs.push(job);
+  }
+  for (const group of groups.values()) {
+    group.jobs.sort((a, b) =>
+      String(b.publishedAt ?? "").localeCompare(String(a.publishedAt ?? "")) ||
+      String(a.postNo ?? "").localeCompare(String(b.postNo ?? ""), undefined, { numeric: true })
+    );
+    group.lastmod = group.jobs.map(publishedDate).filter(Boolean).sort().at(-1) ?? "";
+    group.pageCount = Math.max(1, Math.ceil(group.jobs.length / HUB_PAGE_SIZE));
+  }
+  return [...groups.values()].sort((a, b) =>
+    kind === "circulars" ? compareCircularNames(b.name, a.name) : a.name.localeCompare(b.name)
+  );
+}
+
+function hubSitemapEntries(jobs, origin) {
+  const entries = [];
+  for (const kind of Object.keys(HUB_KINDS)) {
+    const groups = hubGroups(kind, jobs);
+    if (!groups.length) continue;
+    const newest = groups.map(group => group.lastmod).filter(Boolean).sort().at(-1) ?? "";
+    entries.push({ loc: new URL(hubPath(kind), origin).href, lastmod: newest });
+    for (const group of groups) {
+      for (let page = 1; page <= group.pageCount; page += 1) {
+        entries.push({ loc: new URL(hubPath(kind, group.slug, page), origin).href, lastmod: group.lastmod });
+      }
+    }
+  }
+  return entries;
+}
+
+function hubLinksMarkup(job, jobs, origin) {
+  const links = [];
+  for (const kind of Object.keys(HUB_KINDS)) {
+    const name = String(HUB_KINDS[kind].groupName(job) ?? "").trim();
+    const slug = slugifyJobPart(name);
+    if (name && slug) links.push(`<a href="${escapeHtml(new URL(hubPath(kind, slug), origin).href)}">${escapeHtml(HUB_KINDS[kind].heading(name))}</a>`);
+  }
+  if (!links.length) return "";
+  return `<nav class="hub-links" aria-label="More vacancies"><h2>More vacancies</h2><p>${links.join(" · ")}</p></nav>`;
+}
+
+function hubPageShell({ title, description, canonicalUrl, heading, lead, body, breadcrumbs, prevUrl, nextUrl, requestUrl, status = 200, robots = "index, follow" }) {
+  const origin = requestUrl.origin;
+  const savedPageUrl = new URL("/saved-vacancies/", origin).href;
+  const hubNavigation = Object.entries(HUB_KINDS)
+    .map(([kind, config]) => `<a href="${escapeHtml(new URL(hubPath(kind), origin).href)}">${escapeHtml(config.title)}</a>`)
+    .join("");
+  const breadcrumbMarkup = breadcrumbs.map(([label, href]) => href ? `<a href="${escapeHtml(href)}">${escapeHtml(label)}</a>` : `<span>${escapeHtml(label)}</span>`).join(" › ");
+  const breadcrumbSchema = {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: breadcrumbs.map(([label, href], index) => ({
+      "@type": "ListItem", position: index + 1, name: label, item: href || canonicalUrl
+    }))
+  };
+  return htmlResponse(`<!doctype html>
+<html lang="en-ZA"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title)}</title><meta name="description" content="${escapeHtml(description)}">
+<link rel="canonical" href="${escapeHtml(canonicalUrl)}">${prevUrl ? `<link rel="prev" href="${escapeHtml(prevUrl)}">` : ""}${nextUrl ? `<link rel="next" href="${escapeHtml(nextUrl)}">` : ""}
+<meta property="og:title" content="${escapeHtml(title)}"><meta property="og:description" content="${escapeHtml(description)}"><meta property="og:url" content="${escapeHtml(canonicalUrl)}"><meta property="og:type" content="website">
+<script type="application/ld+json">${jsonLdScript(breadcrumbSchema)}</script>
+<link rel="stylesheet" href="${SITE_URL}/styles.css?v=20261118-mobile-nav9"><script src="${SITE_URL}/navigation.js?v=20261118-circular-order1" defer></script>
+<style>.hub-list{list-style:none;margin:0;padding:0;display:grid;gap:.6rem}.hub-list li{padding:.8rem 1rem;border:1px solid rgba(0,0,0,.12);border-radius:.6rem}.hub-list a{font-weight:700}.hub-list span{display:block;font-size:.9rem;opacity:.8}.hub-breadcrumbs{font-size:.9rem;margin:0 0 1rem}.hub-pagination{display:flex;gap:1rem;justify-content:space-between;margin-top:1.5rem}.hub-links{margin:1.5rem 0}</style></head>
+<body class="post-theme"><a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header"><nav class="nav shell" aria-label="Main navigation">
+<a class="brand" href="${SITE_URL}/" aria-label="DPSA Government Jobs home"><img src="${SITE_URL}/south-african-flag.png" width="40" height="40" alt="South African flag"><span class="brand-copy"><span class="brand-title">DPSA</span><span class="brand-subtitle">Government Jobs</span></span></a>
+<details class="mobile-navigation"><summary class="mobile-menu-toggle" aria-label="Open navigation menu" aria-controls="main-nav-links" aria-expanded="false"><span></span><span></span><span></span></summary>
+<div class="nav-links" id="main-nav-links"><a href="${SITE_URL}/">Home</a>${hubNavigation}<a href="${savedPageUrl}">Saved vacancies</a></div></details>
+</nav></header>
+<main id="main"><div class="site-post"><section class="page-hero"><div class="shell">
+<p class="hub-breadcrumbs">${breadcrumbMarkup}</p><h1>${escapeHtml(heading)}</h1><p class="lead">${escapeHtml(lead)}</p>
+</div></section><section class="content-section"><div class="shell">${body}</div></section></div></main>
+<footer class="site-footer"><div class="shell"><div class="footer-bottom"><span>© DPSA Government Jobs</span><span>This is an independent guide and is not affiliated with DPSA.</span></div></div></footer></body></html>`, status, robots);
+}
+
+function hubListMarkup(group, page, origin) {
+  const start = (page - 1) * HUB_PAGE_SIZE;
+  return `<ul class="hub-list">${group.jobs.slice(start, start + HUB_PAGE_SIZE).map(job => {
+    const details = [
+      hiringOrganizationName(job),
+      normalizeProvince(job.province),
+      job.closingDate && `Closing date: ${job.closingDate}`
+    ].filter(Boolean).join(" · ");
+    return `<li><a href="${escapeHtml(new URL(jobPagePath(job), origin).href)}">${escapeHtml(displayJobTitle(job.title))}</a>${details ? `<span>${escapeHtml(details)}</span>` : ""}</li>`;
+  }).join("")}</ul>`;
+}
+
+function hubResponse(kind, slug, page, jobs, requestUrl) {
+  const config = HUB_KINDS[kind];
+  const origin = requestUrl.origin;
+  const groups = hubGroups(kind, jobs);
+  const notFound = () => htmlResponse(`<!doctype html><html lang="en-ZA"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>Page not found | DPSA Government Jobs</title></head><body><h1>Page not found</h1><p><a href="${SITE_URL}/">Browse current government vacancies</a></p></body></html>`, 404, "noindex");
+
+  if (!slug) {
+    if (!groups.length) return notFound();
+    const body = `<ul class="hub-list">${groups.map(group =>
+      `<li><a href="${escapeHtml(new URL(hubPath(kind, group.slug), origin).href)}">${escapeHtml(config.heading(group.name))}</a><span>${group.jobs.length} current ${group.jobs.length === 1 ? "vacancy" : "vacancies"}</span></li>`
+    ).join("")}</ul>`;
+    return hubPageShell({
+      title: `Government vacancies by ${config.noun} | DPSA Government Jobs`,
+      description: `Browse current South African government vacancies by ${config.noun}.`,
+      canonicalUrl: new URL(hubPath(kind), origin).href,
+      heading: `Government vacancies by ${config.noun}`,
+      lead: `Choose a ${config.noun} to see every current vacancy.`,
+      body,
+      breadcrumbs: [["Home", `${SITE_URL}/`], [config.title, ""]],
+      requestUrl
+    });
+  }
+
+  const group = groups.find(candidate => candidate.slug === slug);
+  if (!group || page > group.pageCount) return notFound();
+  const pageUrl = target => new URL(hubPath(kind, slug, target), origin).href;
+  const prevUrl = page > 1 ? pageUrl(page - 1) : "";
+  const nextUrl = page < group.pageCount ? pageUrl(page + 1) : "";
+  const pagination = group.pageCount > 1
+    ? `<nav class="hub-pagination" aria-label="Pagination">${prevUrl ? `<a href="${escapeHtml(prevUrl)}" rel="prev">← Newer vacancies</a>` : "<span></span>"}<span>Page ${page} of ${group.pageCount}</span>${nextUrl ? `<a href="${escapeHtml(nextUrl)}" rel="next">More vacancies →</a>` : "<span></span>"}</nav>`
+    : "";
+  const siblings = groups.filter(candidate => candidate.slug !== slug).slice(0, 12)
+    .map(candidate => `<a href="${escapeHtml(new URL(hubPath(kind, candidate.slug), origin).href)}">${escapeHtml(candidate.name)}</a>`).join(" · ");
+  const body = `${hubListMarkup(group, page, origin)}${pagination}${siblings ? `<nav class="hub-links" aria-label="Other ${escapeHtml(config.title.toLowerCase())}"><h2>Other ${escapeHtml(config.title.toLowerCase())}</h2><p>${siblings}</p></nav>` : ""}`;
+  const heading = config.heading(group.name);
+  return hubPageShell({
+    title: `${heading}${page > 1 ? ` (page ${page})` : ""} | DPSA Government Jobs`,
+    description: config.lead(group.name, group.jobs.length),
+    canonicalUrl: pageUrl(page),
+    heading,
+    lead: config.lead(group.name, group.jobs.length),
+    body,
+    breadcrumbs: [["Home", `${SITE_URL}/`], [config.title, new URL(hubPath(kind), origin).href], [group.name, ""]],
+    prevUrl,
+    nextUrl,
+    requestUrl
+  });
+}
+
+function hubRoute(url, jobs) {
+  const match = url.pathname.match(/^\/(circulars|departments|provinces)(?:\/([a-z0-9-]+))?(?:\/page\/(\d{1,4}))?\/?$/);
+  if (!match) return null;
+  const [, kind, slug = "", pageValue] = match;
+  const redirect = path => new Response(null, { status: 301, headers: { Location: new URL(path, url.origin).href, "Cache-Control": "public, max-age=3600" } });
+  if (pageValue !== undefined && (!slug || Number(pageValue) <= 1)) return redirect(hubPath(kind, slug));
+  const canonicalPath = hubPath(kind, slug, pageValue ? Number(pageValue) : 1);
+  if (url.pathname !== canonicalPath) return redirect(canonicalPath);
+  return hubResponse(kind, slug, pageValue ? Number(pageValue) : 1, jobs, url);
+}
+
 function sitemapResponse(jobs, requestUrl) {
   const pages = jobs.filter(job => !isExpired(job)).map(job => {
-    const lastmod = parseSouthAfricanDate(job.circularDate || "", false)?.slice(0, 10);
+    const lastmod = publishedDate(job);
     return `  <url><loc>${escapeHtml(new URL(jobPagePath(job), requestUrl.origin).href)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`;
   }).join("\n");
-  return new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages}\n</urlset>`, {
+  const hubPages = hubSitemapEntries(jobs, requestUrl.origin).map(entry =>
+    `  <url><loc>${escapeHtml(entry.loc)}</loc>${entry.lastmod ? `<lastmod>${entry.lastmod}</lastmod>` : ""}</url>`
+  ).join("\n");
+  return new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${[hubPages, pages].filter(Boolean).join("\n")}\n</urlset>`, {
     headers: {
       "Content-Type": "application/xml; charset=utf-8",
       "Cache-Control": "public, max-age=300"
@@ -1862,7 +2099,7 @@ async function runAutomaticIndexing(env, jobs, now = Date.now()) {
     .map(job => ({ job, url: new URL(jobPagePath(job), WORKER_SITE_URL).href }))
     .filter(({ url }) => !recordsByUrl.has(url) || recordsByUrl.get(url).deletedAt)
     .sort((a, b) =>
-      String(parseSouthAfricanDate(b.job.circularDate || "", false) ?? "").localeCompare(String(parseSouthAfricanDate(a.job.circularDate || "", false) ?? "")) ||
+      String(b.job.publishedAt ?? "").localeCompare(String(a.job.publishedAt ?? "")) ||
       String(b.job.postNo ?? "").localeCompare(String(a.job.postNo ?? ""), undefined, { numeric: true })
     );
   const removedRecords = records.filter(record => !record.deletedAt && !activeUrls.has(record.url));
@@ -2237,6 +2474,8 @@ export default {
 
       const jobs = await loadPublishedJobs(env);
       if (url.pathname === "/sitemap.xml") return sitemapResponse(jobs, url);
+      const hubResult = hubRoute(url, jobs);
+      if (hubResult) return hubResult;
       const legacyJobPath = url.pathname.match(/^\/jobs\/([^/]+)\/?$/);
       if (legacyJobPath) {
         let jobId;
@@ -2338,6 +2577,7 @@ export default {
     const previousJobs = await loadPublishedJobs(env);
     const previousIds = new Set(previousJobs.map(job => job.id));
     const cleanedJobs = prunePublishedJobs(jobs);
+    cleanedJobs.jobs = stampPublishedAt(cleanedJobs.jobs, previousJobs).jobs;
     const serializedJobs = JSON.stringify(cleanedJobs.jobs);
     if (new TextEncoder().encode(serializedJobs).byteLength > MAX_JOBS_BYTES) {
       return jsonResponse({ error: "Job list is too large to store. Shorten vacancy descriptions and try again." }, 413);
